@@ -36,14 +36,24 @@ if "GDAL_DATA" not in os.environ:
     if os.path.isdir(_gdal_data):
         os.environ["GDAL_DATA"] = _gdal_data
 
+import re                                         # noqa: E402
+import numpy as np                                # noqa: E402
 import requests                                   # noqa: E402
 from requests.adapters import HTTPAdapter         # noqa: E402
+from osgeo import gdal                            # noqa: E402
 
 import engine                                     # noqa: E402
 
 TOKEN_URL = "https://planetarycomputer.microsoft.com/api/sas/v1/token"
 CDSE_TOKEN_URL = ("https://identity.dataspace.copernicus.eu/auth/realms/"
                   "CDSE/protocol/openid-connect/token")
+M2M_URL = "https://m2m.cr.usgs.gov/api/api/json/stable/"
+# USGS M2M dataset of each Landsat Level-1 platform (STAC "LANDSAT_8")
+M2M_DATASETS = {"landsat_4": "landsat_tm_c2_l1",
+                "landsat_5": "landsat_tm_c2_l1",
+                "landsat_7": "landsat_etm_c2_l1",
+                "landsat_8": "landsat_ot_c2_l1",
+                "landsat_9": "landsat_ot_c2_l1"}
 RETRIES = 5
 CHUNK = 1024 * 1024
 
@@ -53,10 +63,15 @@ PLATFORMS = [("Landsat 4", "landsat-4"), ("Landsat 5", "landsat-5"),
 S2_PLATFORMS = [("Sentinel-2A", "sentinel-2a"),
                 ("Sentinel-2B", "sentinel-2b"),
                 ("Sentinel-2C", "sentinel-2c")]
+# USGS STAC writes "LANDSAT_8"; compared in lower case
+L1_PLATFORMS = [(label, value.replace("-", "_"))
+                for label, value in PLATFORMS]
 
 # extra raw bands that can be downloaded on top of the products
-# (Landsat names; each source maps them to its own asset)
-EXTRA_BANDS = {"qa_pixel": "QA_PIXEL (cloud / shadow mask)"}
+# (Landsat names; each source maps them to its own asset, None = the
+# source does not have it -> the GUI greys the box out)
+EXTRA_BANDS = {"qa_pixel": "QA_PIXEL (cloud / shadow mask)",
+               "pan": "B8 panchromatic (15 m, Landsat 7-9)"}
 
 # =============================================================================
 #  SOURCES — where scenes come from. Band names everywhere else are the
@@ -71,7 +86,8 @@ SOURCES = {
         "platforms": PLATFORMS, "default_platforms": ["landsat-5",
                                                       "landsat-7"],
         "platform_filter": True, "signed": True, "auth": None,
-        "https_alternate": False, "ext": ".tif", "asset_map": {},
+        "https_alternate": False, "ext": ".tif",
+        "asset_map": {"pan": None},     # Level-2 has no B8
         # folder "" = straight into the output folder, as before, so
         # downloads already started there still resume
         "products": True, "max_connections": None, "folder": "",
@@ -79,6 +95,23 @@ SOURCES = {
         "extra_label": "QA_PIXEL (cloud / shadow mask)",
         "hint": "2001-2003: Landsat 5 + 7. Landsat 7 has scan-line gaps "
                 "(SLC-off) after 31 May 2003."},
+    "landsat_l1": {
+        "label": "Landsat C2 Level-1 (USGS — login, has B8 pan)",
+        "stac_url": "https://landsatlook.usgs.gov/stac-server/search",
+        "collection": "landsat-c2l1",
+        "platforms": L1_PLATFORMS,
+        "default_platforms": ["landsat_7", "landsat_8", "landsat_9"],
+        "platform_filter": False,          # values are "LANDSAT_8"
+        "signed": False, "auth": "usgs",
+        "https_alternate": False, "ext": ".TIF",
+        "asset_map": {"lwir11": None, "lwir": None},
+        "products": False, "max_connections": 8,
+        "folder": "Landsat_L1", "gb_per_band": 0.08,
+        "extra_label": "QA_PIXEL (cloud / shadow mask)",
+        "hint": "Top-of-atmosphere Level-1 bands (not surface "
+                "reflectance), incl. B8 panchromatic 15 m (Landsat 7-9). "
+                "Needs a USGS account with M2M access + an application "
+                "token."},
     "s2_earthsearch": {
         "label": "Sentinel-2 L2A (Earth Search, AWS — fast, no login)",
         "stac_url": "https://earth-search.aws.element84.com/v1/search",
@@ -88,12 +121,35 @@ SOURCES = {
         "platform_filter": True, "signed": False, "auth": None,
         "https_alternate": False, "ext": ".tif",
         "asset_map": {"nir08": "nir", "qa_pixel": "scl",
-                      "lwir11": None, "lwir": None},
+                      "lwir11": None, "lwir": None,
+                      "pan": None},
         "products": False, "max_connections": None, "folder": "Sentinel2",
         "gb_per_band": 0.18,
         "extra_label": "SCL (scene classification / cloud mask)",
         "hint": "Sentinel-2 starts mid-2015. Raw bands at native "
-                "resolution (10 m: blue, green, red, nir; 20 m: swir)."},
+                "resolution (10 m: blue, green, red, nir; 20 m: swir). "
+                "Older years are still being added — if few scenes "
+                "are found, use the 'all years' source."},
+    "s2_earthsearch_old": {
+        "label": "Sentinel-2 L2A (Earth Search, all years — no login)",
+        "stac_url": "https://earth-search.aws.element84.com/v1/search",
+        "collection": "sentinel-2-l2a",
+        "platforms": S2_PLATFORMS,
+        "default_platforms": [p for _, p in S2_PLATFORMS],
+        "platform_filter": True, "signed": False, "auth": None,
+        "https_alternate": False, "ext": ".tif",
+        "asset_map": {"nir08": "nir", "qa_pixel": "scl",
+                      "lwir11": None, "lwir": None,
+                      "pan": None},
+        # same scene often listed twice (_0_ / _1_ = re-processed);
+        # bands with a +1000 offset get it removed after download
+        "dedupe": True, "fix_offset": True,
+        "products": False, "max_connections": None,
+        "folder": "Sentinel2_AllYears", "gb_per_band": 0.18,
+        "extra_label": "SCL (scene classification / cloud mask)",
+        "hint": "Older Earth Search collection — complete archive, no "
+                "login. From Jan 2022 ESA adds +1000 to band values; "
+                "the downloader subtracts it, so all years match."},
     "s2_cdse": {
         "label": "Sentinel-2 L2A (Copernicus Data Space — login)",
         "stac_url": "https://stac.dataspace.copernicus.eu/v1/search",
@@ -106,7 +162,8 @@ SOURCES = {
         "asset_map": {"blue": "B02_10m", "green": "B03_10m",
                       "red": "B04_10m", "nir08": "B08_10m",
                       "swir16": "B11_20m", "swir22": "B12_20m",
-                      "qa_pixel": "SCL_20m", "lwir11": None, "lwir": None},
+                      "qa_pixel": "SCL_20m", "lwir11": None, "lwir": None,
+                      "pan": None},
         "products": False, "max_connections": 4,   # CDSE per-user limit
         "folder": "Sentinel2_CDSE", "gb_per_band": 0.12,
         "extra_label": "SCL (scene classification / cloud mask)",
@@ -132,6 +189,57 @@ def asset_href(source, item, asset):
     if source["https_alternate"]:
         return entry["alternate"]["https"]["href"]
     return entry["href"]
+
+
+def preview_href(item):
+    """URL of the scene's small quick-look image (PNG / JPEG), or None.
+    Planetary Computer: "rendered_preview"; Earth Search / CDSE:
+    "thumbnail" (CDSE keeps the https link under "alternate")."""
+    for name in ("rendered_preview", "thumbnail"):
+        entry = item["assets"].get(name)
+        if entry is None:
+            continue
+        href = entry["href"]
+        if not href.startswith("http"):
+            href = entry.get("alternate", {}).get("https", {}).get("href")
+        if href:
+            return href
+    return None
+
+
+def scene_grid(item):
+    """(epsg, west, north, width, height) in metres of the scene's raster
+    grid — the quick-look covers exactly this extent. From the item's
+    proj:* fields (Landsat) or the first band that has them (S2).
+    None if the item does not say."""
+    for entry in [item["properties"]] + list(item["assets"].values()):
+        transform, shape = entry.get("proj:transform"), entry.get(
+            "proj:shape")
+        if not transform or not shape:
+            continue
+        epsg = entry.get("proj:epsg") or item["properties"].get(
+            "proj:epsg")
+        code = entry.get("proj:code") or item["properties"].get(
+            "proj:code")
+        if not epsg and code and code.upper().startswith("EPSG:"):
+            epsg = int(code.split(":")[1])
+        if not epsg:
+            continue
+        rows, columns = shape
+        return (int(epsg), transform[2], transform[5],
+                columns * transform[0], rows * -transform[4])
+    return None
+
+
+def fetch_preview(item, session=None):
+    """Bytes of the quick-look image (raises if there is none)."""
+    href = preview_href(item)
+    if href is None:
+        raise RuntimeError("this scene has no preview image")
+    response = (session or requests).get(href, timeout=60)
+    if response.status_code != 200:
+        raise RuntimeError(f"preview failed (code {response.status_code})")
+    return response.content
 
 
 class Cancelled(Exception):
@@ -191,8 +299,56 @@ def search_stac(source, aoi, date_from, date_to, clouds, platforms):
             body = dict(body, **link["body"]) if link.get("merge") \
                 else link.get("body", body)
     # platform filter on our side too (needed where the server can't)
-    return [item for item in items
-            if engine.scene_platform(item).lower() in platforms]
+    items = [item for item in items
+             if engine.scene_platform(item).lower() in platforms]
+    return newest_versions(items) if source.get("dedupe") else items
+
+
+def newest_versions(items):
+    """Old Earth Search lists a re-processed scene next to the original
+    (S2A_52KDA_20220320_0_L2A / ..._1_L2A): keep the newest baseline."""
+    best = {}
+    for item in items:
+        key = re.sub(r"_\d+_L2A$", "", item["id"])
+        rank = (item["properties"].get("s2:processing_baseline", ""),
+                item["id"])
+        if key not in best or rank > best[key][0]:
+            best[key] = (rank, item)
+    return [item for _, item in best.values()]
+
+
+def band_offset(item, asset):
+    """The asset's stored offset (raster:bands), e.g. -0.1 = values
+    carry +1000 (ESA processing baseline 04.00+, from 25 Jan 2022)."""
+    bands = item["assets"][asset].get("raster:bands") or [{}]
+    return bands[0].get("offset") or 0
+
+
+def remove_offset(source_path, target, scale_offset):
+    """Writes source_path minus the offset (in raw values: -0.1 / 0.0001
+    = 1000) to target. Nodata 0 stays 0; valid pixels never drop below
+    1, so they are not mistaken for nodata. Row blocks keep RAM small."""
+    shift = int(round(-scale_offset / 0.0001))
+    src = gdal.Open(source_path)
+    band = src.GetRasterBand(1)
+    temp_path = target + ".fix.tif"
+    out = gdal.GetDriverByName("GTiff").Create(
+        temp_path, src.RasterXSize, src.RasterYSize, 1, gdal.GDT_UInt16,
+        options=["COMPRESS=DEFLATE", "PREDICTOR=2", "TILED=YES",
+                 "BIGTIFF=IF_SAFER"])
+    out.SetGeoTransform(src.GetGeoTransform())
+    out.SetProjection(src.GetProjection())
+    out_band = out.GetRasterBand(1)
+    out_band.SetNoDataValue(0)
+    for y in range(0, src.RasterYSize, 1024):
+        rows = min(1024, src.RasterYSize - y)
+        data = band.ReadAsArray(0, y, src.RasterXSize, rows).astype(
+            np.int32)
+        fixed = np.where(data == 0, 0, np.maximum(data - shift, 1))
+        out_band.WriteArray(fixed.astype(np.uint16), 0, y)
+    out_band.FlushCache()
+    out = src = None                   # close both files
+    os.replace(temp_path, target)
 
 
 def search_chunks(source, aoi, date_from, date_to, clouds, platforms,
@@ -303,6 +459,130 @@ class TokenAuth:
             return {"Authorization": f"Bearer {self.token}"}
 
 
+class UsgsAuth:
+    """USGS M2M login (EarthExplorer username + application token —
+    not the password). The search runs on the open LandsatLook STAC;
+    only the band files come through M2M: download-options lists a
+    scene's files, download-request returns a pre-signed URL per file,
+    so the download itself needs no header."""
+
+    def __init__(self, session, username, token, stop=None):
+        self.session = session
+        self.username = username
+        self.token = token
+        self.stop = stop or threading.Event()
+        self.lock = threading.Lock()
+        self.api_key = None
+        self.files = {}           # scene id -> {FILE NAME: (entity, product)}
+        self.urls = {}            # (scene id, asset) -> url
+
+    def _call(self, endpoint, payload, relogin=True):
+        headers = {"X-Auth-Token": self.api_key} if self.api_key else {}
+        response = self.session.post(M2M_URL + endpoint, json=payload,
+                                     headers=headers, timeout=120)
+        try:
+            body = response.json()
+        except ValueError:
+            body = {"errorCode": f"HTTP {response.status_code}",
+                    "errorMessage": "no JSON answer"}
+        code = body.get("errorCode")
+        if not code:
+            return body.get("data")
+        if relogin and endpoint != "login-token" and \
+                (code.startswith("AUTH") or code.startswith("HTTP 40")):
+            self._login()                     # key expired: once more
+            return self._call(endpoint, payload, relogin=False)
+        raise RuntimeError(f"USGS {endpoint}: {code} — "
+                           f"{body.get('errorMessage', '')}")
+
+    def _login(self):
+        self.api_key = None
+        try:
+            self.api_key = self._call("login-token", {
+                "username": self.username, "token": self.token})
+        except RuntimeError as error:
+            raise LoginFailed(
+                f"USGS login failed — check the username and application "
+                f"token, and that M2M access is approved ({error})")
+
+    def headers(self, refresh=False):
+        """Download URLs are pre-signed; this only checks the login."""
+        with self.lock:
+            if self.api_key is None:
+                self._login()
+        return {}
+
+    def _scene_files(self, item):
+        platform = engine.scene_platform(item).lower()
+        dataset = M2M_DATASETS.get(platform)
+        if dataset is None:
+            raise RuntimeError(f"no USGS dataset for {platform}")
+        products = self._call("download-options", {
+            "datasetName": dataset,
+            "entityIds": [item["properties"]["landsat:scene_id"]],
+            "includeSecondaryFileGroups": True}) or []
+        files = {}
+        for product in products:
+            for entry in [product] + (product.get("secondaryDownloads")
+                                      or []):
+                if entry.get("available") and entry.get("displayId"):
+                    files[entry["displayId"].upper()] = (
+                        entry["entityId"], entry["id"])
+        return files
+
+    def _file_url(self, entity, product):
+        label = f"hydro_{entity}_{product}"
+        data = self._call("download-request", {
+            "downloads": [{"entityId": entity, "productId": product}],
+            "label": label}) or {}
+        for entry in data.get("availableDownloads") or []:
+            if entry.get("url"):
+                return entry["url"]
+        for _ in range(60):                   # being prepared: ~10 min
+            if self.stop.wait(10):
+                raise Cancelled()
+            data = self._call("download-retrieve", {"label": label}) or {}
+            for entry in data.get("available") or []:
+                if entry.get("url"):
+                    return entry["url"]
+        raise RuntimeError("USGS did not prepare the file within 10 min")
+
+    def band_url(self, item, asset, refresh=False):
+        key = (item["id"], asset)
+        with self.lock:
+            if self.api_key is None:
+                self._login()
+            if not refresh and key in self.urls:
+                return self.urls[key]
+            if item["id"] not in self.files:
+                self.files[item["id"]] = self._scene_files(item)
+            name = item["assets"][asset]["href"].rsplit("/", 1)[1].upper()
+            match = self.files[item["id"]].get(name)
+            if match is None:
+                raise RuntimeError(f"USGS offers no {name} for download")
+            self.urls[key] = self._file_url(*match)
+            return self.urls[key]
+
+
+# auth key of a source -> how the GUI asks for it and which class logs in
+LOGINS = {
+    "cdse": {"title": "Copernicus login:", "user_hint": "e-mail",
+             "secret_hint": "password (not saved)",
+             "link": ("https://dataspace.copernicus.eu",
+                      "Free account: dataspace.copernicus.eu"),
+             "missing": "Enter your Copernicus Data Space e-mail and "
+                        "password (section 0).",
+             "auth": TokenAuth},
+    "usgs": {"title": "USGS login:", "user_hint": "username",
+             "secret_hint": "application token (not saved)",
+             "link": ("https://ers.cr.usgs.gov/profile/access",
+                      "M2M access + token: ers.cr.usgs.gov"),
+             "missing": "Enter your USGS EarthExplorer username and M2M "
+                        "application token (section 0).",
+             "auth": UsgsAuth},
+}
+
+
 # =============================================================================
 #  DOWNLOADER
 # =============================================================================
@@ -348,7 +628,10 @@ class BulkDownloader:
         self.closed = False
 
     def set_login(self, auth_key, username, password):
-        self.auths[auth_key] = TokenAuth(self.session, username, password)
+        auth = LOGINS[auth_key]["auth"](self.session, username, password)
+        if hasattr(auth, "stop"):
+            auth.stop = self.stop             # Stop also ends its waits
+        self.auths[auth_key] = auth
 
     def band_pool(self, source):
         with self._lock:
@@ -424,7 +707,8 @@ class BulkDownloader:
         if os.path.exists(target):
             return target
         temp_path = target + ".part"
-        href = asset_href(source, item, asset)
+        resolve = getattr(self.auths.get(source["auth"]), "band_url", None)
+        href = None if resolve else asset_href(source, item, asset)
         refresh = False
         failures = 0
         entry = {"scene": item["id"], "asset": asset, "done": 0,
@@ -438,6 +722,8 @@ class BulkDownloader:
             got = 0
             entry["done"] = have
             try:
+                if resolve:                   # USGS: URL per file, on demand
+                    href = resolve(item, asset, refresh=refresh)
                 headers = {"Range": f"bytes={have}-"} if have else {}
                 with self._request(source, href, headers,
                                    refresh) as response:
@@ -446,8 +732,8 @@ class BulkDownloader:
                         refresh = True
                         raise RuntimeError(f"code {code} (token)")
                     if code == 416:            # .part is already whole
-                        os.replace(temp_path, target)
-                        return target
+                        return self._finish(item, asset, source,
+                                            temp_path, target, entry)
                     if code == 206:
                         mode = "ab"
                         total = int(response.headers.get(
@@ -472,8 +758,8 @@ class BulkDownloader:
                 if total and have + got < total:
                     raise RuntimeError(f"incomplete ({have + got} of "
                                        f"{total} bytes)")
-                os.replace(temp_path, target)
-                return target
+                return self._finish(item, asset, source, temp_path,
+                                    target, entry)
             except (Cancelled, LoginFailed):
                 raise                       # keep .part for resuming
             except Exception as error:
@@ -488,6 +774,20 @@ class BulkDownloader:
                          f"(fail {failures}/{RETRIES}): "
                          f"{str(error)[:80]}")
                 self.stop.wait(min(60, 5 * max(1, failures)))
+
+    def _finish(self, item, asset, source, temp_path, target, entry):
+        """Complete .part -> target; removes the +1000 offset first
+        where the source asks for it (the target only appears once the
+        band is final, so a crash here just repeats the fix)."""
+        offset = band_offset(item, asset) if source.get("fix_offset") \
+            else 0
+        if offset:
+            entry["state"] = "removing +1000 offset"
+            remove_offset(temp_path, target, offset)
+            self._remove(temp_path)
+        else:
+            os.replace(temp_path, target)
+        return target
 
     @staticmethod
     def _remove(path):

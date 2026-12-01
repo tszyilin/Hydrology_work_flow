@@ -1,25 +1,27 @@
 """GSDM Figure 2 (duration-limit zones) map.
 
-Shows the scanned Bureau reference figure straight from the plugin data
-folder (``pmp_toolbox/data/gsdm_duration_zones.png``) and drops a
-catchment centroid marker on top.  The image is georeferenced with a
-simple linear (equirectangular) fit between the visible graticule
-corners, which is close enough to tell WHICH duration zone a catchment
-falls into.
+Draws the 6-hour, intermediate and 3-hour zones as vector polygons from
+``pmp_toolbox/data/gsdm_zones.json`` and drops the catchment centroid on top.
+The limit lines are the Bureau's own digitisation (GSAM CD, Oct 2006,
+``pmp_zones/gsdm_limits.shp``), in GDA94 lon/lat, so the marker sits in true
+coordinates.  Rebuild the JSON with
+``01_Rainfall_Estimation/02_PMP_QGIS/tools/build_gsdm_zones.py``.
 
 matplotlib-only, no QGIS canvas.
 """
 from __future__ import annotations
 
+import json
+
 from ....qt_compat import QLabel, QVBoxLayout, QWidget
 
 
-# Approximate lat/lon extent of the reference PNG. The scanned figure is
-# drawn on an Albers Equal-Area Conic sheet, so this rectangular fit is
-# not exact — but the whole image sits well inside the fitted rectangle
-# and centroid markers land in the correct duration zone anyway. Numbers
-# below were read off the dashed graticule labels in the reference PNG.
-_IMAGE_EXTENT = (109.0, 155.5, -42.0, -8.5)   # (lon_min, lon_max, lat_min, lat_max)
+# key in gsdm_zones.json -> (fill colour, legend label)
+_ZONES = {
+    "6": ("#bcd9ef", "6 hours (1000 km²)"),
+    "intermediate": ("#f6e3a1", "Intermediate zone"),
+    "3": ("#f2b8a0", "3 hours (1000 km²)"),
+}
 
 
 class GsdmMapTab(QWidget):
@@ -33,7 +35,7 @@ class GsdmMapTab(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         self._layout = layout
-        self._info = QLabel("Loading GSDM duration-limit figure…")
+        self._info = QLabel("Loading GSDM duration-limit zones…")
         self._info.setWordWrap(True)
         layout.addWidget(self._info)
 
@@ -48,7 +50,6 @@ class GsdmMapTab(QWidget):
                 FigureCanvasQTAgg as FigureCanvas,
             )
             from matplotlib.figure import Figure
-            import matplotlib.image as mpimg
         except ImportError:
             self._info.setText(
                 "GSDM map needs matplotlib, which is not available in this QGIS."
@@ -56,16 +57,16 @@ class GsdmMapTab(QWidget):
             return
 
         try:
-            image_path = self._data_dir() / "gsdm_duration_zones.png"
-            image = mpimg.imread(str(image_path))
+            path = self._data_dir() / "gsdm_zones.json"
+            with open(path, "r", encoding="utf-8") as fh:
+                self._data = json.load(fh)
         except Exception as exc:  # noqa: BLE001
             self._info.setText(
-                f"Could not load GSDM figure PNG: {type(exc).__name__}: {exc}"
+                f"Could not load GSDM zones: {type(exc).__name__}: {exc}"
             )
             return
 
         self._info.deleteLater()
-        self._image = image
 
         self._figure = Figure(figsize=(6.5, 6.5), tight_layout=True)
         self._canvas = FigureCanvas(self._figure)
@@ -83,24 +84,44 @@ class GsdmMapTab(QWidget):
         return Path(__file__).resolve().parent.parent / "pmp_toolbox" / "data"
 
     def _draw_base_map(self):
+        from matplotlib.patches import Patch
+
         ax = self._ax
         ax.clear()
         ax.set_facecolor("#ffffff")
-        lon_min, lon_max, lat_min, lat_max = _IMAGE_EXTENT
-        ax.imshow(
-            self._image,
-            extent=[lon_min, lon_max, lat_min, lat_max],
-            aspect="auto",
-            interpolation="bilinear",
-            zorder=0,
+        # Equal ground distance at ~25°S.
+        ax.set_aspect(1 / 0.9, adjustable="datalim")
+        ax.grid(True, linestyle=":", linewidth=0.5, color="#d6dbe0")
+
+        for key, (colour, _label) in _ZONES.items():
+            for ring in self._data["zones"].get(key, []):
+                ax.fill(
+                    [p[0] for p in ring], [p[1] for p in ring],
+                    facecolor=colour, edgecolor="#3f4a52", linewidth=0.5,
+                    zorder=1,
+                )
+        for lines in self._data.get("lines", {}).values():
+            for line in lines:
+                ax.plot(
+                    [p[0] for p in line], [p[1] for p in line],
+                    color="#1b1b1b", linestyle=(0, (1.5, 1.5)), linewidth=1.4,
+                    zorder=2,
+                )
+
+        ax.legend(
+            handles=[
+                Patch(facecolor=c, edgecolor="#3f4a52", label=lbl)
+                for c, lbl in _ZONES.values()
+            ],
+            loc="lower left", fontsize=8, framealpha=0.9,
         )
         ax.set_xlabel("Longitude (°E)")
         ax.set_ylabel("Latitude (°S)")
         ax.set_title(
             "GSDM Figure 2 — duration-limit zones (Bureau of Meteorology)"
         )
-        ax.set_xlim(lon_min, lon_max)
-        ax.set_ylim(lat_min, lat_max)
+        ax.set_xlim(110, 156)
+        ax.set_ylim(-45, -9)
 
     # ------------------------------------------------------------- public
     def set_location(self, lat, lon, layer_name: str = ""):

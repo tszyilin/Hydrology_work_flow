@@ -4,11 +4,9 @@ The downloader itself (``satellite_downloader/landsat_gui.py``, PySide6 +
 GDAL) runs in its own Anaconda Python process, never inside QGIS: bulk
 downloads take hours and building products holds ~1 GB numpy arrays, so a
 separate process keeps QGIS responsive and a crash there can't take an
-unsaved QGIS project with it. This module only
-
-  * starts that process, handing over the selected polygons as the area
-    of interest and a folder next to the project as the output, and
-  * loads the finished GeoTIFFs back into the map, one group per folder.
+unsaved QGIS project with it. This module only starts that process,
+handing over the selected polygons as the area of interest and a folder
+next to the project as the output.
 """
 from __future__ import annotations
 
@@ -161,40 +159,3 @@ def launch(iface, parent=None):
             f"Started in its own window ({where}). Log: {log_path}")
     return proc
 
-
-def load_results(iface, parent=None):
-    """Pick the downloader's output folder and add every GeoTIFF under it,
-    one layer group per sub-folder (the yearly folders)."""
-    from qgis.core import QgsProject, QgsRasterLayer
-    start = _settings_value("results_folder") or default_output_folder()
-    folder = QFileDialog.getExistingDirectory(
-        parent, "Downloaded imagery folder", start)
-    if not folder:
-        return 0
-    _set_settings_value("results_folder", folder)
-    project = QgsProject.instance()
-    root = project.layerTreeRoot().insertGroup(0, os.path.basename(folder))
-    added, failed = 0, []
-    for dirpath, dirnames, filenames in os.walk(folder):
-        dirnames.sort()
-        tifs = sorted(f for f in filenames if f.lower().endswith((".tif", ".tiff")))
-        if not tifs:
-            continue
-        rel = os.path.relpath(dirpath, folder)
-        group = root if rel == "." else root.addGroup(rel.replace(os.sep, " / "))
-        for name in tifs:
-            layer = QgsRasterLayer(os.path.join(dirpath, name),
-                                   os.path.splitext(name)[0])
-            if not layer.isValid():
-                failed.append(name)
-                continue
-            project.addMapLayer(layer, False)
-            group.addLayer(layer)
-            added += 1
-    if not added:
-        root.parent().removeChildNode(root)
-    message = f"Added {added} raster(s) from {folder}."
-    if failed:
-        message += f"\n{len(failed)} could not be read: " + ", ".join(failed[:10])
-    QMessageBox.information(parent, "Add Downloaded Imagery", message)
-    return added

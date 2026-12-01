@@ -5,8 +5,7 @@ LANDSAT BULK DOWNLOADER — standalone GUI (runs outside QGIS).
 Same data and products as the "Landsat Download" QGIS plugin
 (engine.py in ./Landsat-Download), but:
   - many parallel band downloads (up to 32) instead of 4 scenes
-  - search split per year (2001 / 2002 / 2003 ...) with one
-    sub-folder per year
+  - output path + editable folder name (default per data source)
   - no scene limit, no QGIS layers loaded -> nothing to crash QGIS
   - Stop button, live speed / ETA, resumable (re-run = continue)
 
@@ -22,13 +21,14 @@ import json
 import argparse
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import fast_engine
 from fast_engine import engine
 
 from osgeo import ogr, osr
-from PySide6.QtCore import Qt, QDate, QTimer, QSettings
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QDate, QTimer, QSettings, QPointF
+from PySide6.QtGui import QColor, QPixmap, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QComboBox, QLineEdit, QPushButton, QSpinBox, QDateEdit, QCheckBox,
@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 
 COLOR = "#00bde7"
 COLOR_HOVER = "#009ec2"
+AOI_COLOR = "#ffd400"          # AOI outline on the preview
 
 
 # =============================================================================
@@ -95,6 +96,82 @@ def geojson_from_bbox(west, south, east, north):
                              [west, north], [west, south]]]}
 
 
+def aoi_on_preview(aoi, item):
+    """The AOI (WGS84 GeoJSON) as rings of (x, y) fractions of the
+    scene's quick-look (0,0 = top left, 1,1 = bottom right), or None
+    if the scene does not say where its grid is."""
+    grid = fast_engine.scene_grid(item)
+    if aoi is None or grid is None:
+        return None
+    epsg, west, north, width, height = grid
+    wgs84, target = osr.SpatialReference(), osr.SpatialReference()
+    wgs84.ImportFromEPSG(4326)
+    target.ImportFromEPSG(epsg)
+    for srs in (wgs84, target):
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    geometry = ogr.CreateGeometryFromJson(json.dumps(aoi))
+    geometry.Transform(osr.CoordinateTransformation(wgs84, target))
+
+    rings = []
+
+    def collect(part):
+        if part.GetGeometryCount():
+            for i in range(part.GetGeometryCount()):
+                collect(part.GetGeometryRef(i))
+        elif part.GetPointCount():
+            rings.append([((x - west) / width, (north - y) / height)
+                          for x, y, *_ in part.GetPoints()])
+
+    collect(geometry)
+    return rings
+
+
+class PreviewLabel(QLabel):
+    """Shows a pixmap scaled to fit, re-scaled when the pane resizes,
+    with the AOI outline drawn on top (after scaling -> crisp lines)."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(200, 200)
+        self.setStyleSheet("background-color: #20262a; color: #c0c8cc;")
+        self.pixmap_full = None
+        self.rings = None
+
+    def show_pixmap(self, pixmap, rings=None):
+        self.pixmap_full = pixmap
+        self.rings = rings
+        self._rescale()
+
+    def show_text(self, text):
+        self.pixmap_full = None
+        self.clear()
+        self.setText(text)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rescale()
+
+    def _rescale(self):
+        if self.pixmap_full is None:
+            return
+        pixmap = self.pixmap_full.scaled(
+            self.size(), Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation)
+        if self.rings:
+            w, h = pixmap.width(), pixmap.height()
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for pen in (QPen(QColor(0, 0, 0, 160), 4),     # dark halo
+                        QPen(QColor(AOI_COLOR), 2)):
+                painter.setPen(pen)
+                for ring in self.rings:
+                    painter.drawPolyline(QPolygonF(
+                        [QPointF(x * w, y * h) for x, y in ring]))
+            painter.end()
+        self.setPixmap(pixmap)
+
+
 # =============================================================================
 #  MAIN WINDOW
 # =============================================================================
@@ -104,7 +181,7 @@ class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Landsat / Sentinel-2 Bulk Downloader")
-        self.resize(1250, 900)
+        self.resize(1650, 900)
         self.setStyleSheet(
             f"QGroupBox {{ font-weight: bold; }} "
             f"QGroupBox::title {{ color: {COLOR}; }} "
@@ -113,6 +190,7 @@ class MainWindow(QWidget):
         self.results = []          # [(label, [items])]
         self.rows = []             # [(label, item)] in table order
         self.rows_source = None    # the source those rows came from
+        self.rows_aoi = None       # ... and the AOI (WGS84 GeoJSON)
         self.source_key = None
         self.downloader = None
         self.worker = None
@@ -122,11 +200,19 @@ class MainWindow(QWidget):
         self.scene_status = {}     # scene id -> (text, key) — survives
         #                            new searches while the queue runs
         self.band_speed = {}       # (scene, band) -> (time, bytes, B/s)
+        self.preview_pool = ThreadPoolExecutor(2)
+        self.preview_session = fast_engine.make_session(2)
+        self.preview_cache = {}    # scene id -> image bytes
+        self.preview_events = []
+        self.preview_loading = set()
+        self.preview_wanted = None # scene id the pane should show
+        self.preview_item = None
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self._build_left())
         splitter.addWidget(self._build_right())
-        splitter.setSizes([480, 770])
+        splitter.addWidget(self._build_preview())
+        splitter.setSizes([480, 770, 400])
         outer = QVBoxLayout(self)
         outer.addWidget(splitter)
 
@@ -150,19 +236,18 @@ class MainWindow(QWidget):
         self.login_box = QWidget()
         login = QGridLayout(self.login_box)
         login.setContentsMargins(0, 0, 0, 0)
+        # texts filled in per source from fast_engine.LOGINS
         self.user_edit = QLineEdit()
-        self.user_edit.setPlaceholderText("e-mail")
         self.password_edit = QLineEdit()
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_edit.setPlaceholderText("password (not saved)")
-        login.addWidget(QLabel("Copernicus login:"), 0, 0)
+        self.login_title = QLabel()
+        login.addWidget(self.login_title, 0, 0)
         login.addWidget(self.user_edit, 0, 1)
         login.addWidget(self.password_edit, 0, 2)
-        signup = QLabel('<a href="https://dataspace.copernicus.eu">'
-                        'Free account: dataspace.copernicus.eu</a>')
-        signup.setOpenExternalLinks(True)
-        signup.setStyleSheet("font-weight: normal;")
-        login.addWidget(signup, 1, 1, 1, 2)
+        self.signup_label = QLabel()
+        self.signup_label.setOpenExternalLinks(True)
+        self.signup_label.setStyleSheet("font-weight: normal;")
+        login.addWidget(self.signup_label, 1, 1, 1, 2)
         grid.addWidget(self.login_box, 1, 0, 1, 2)
         layout.addWidget(group)
 
@@ -216,17 +301,12 @@ class MainWindow(QWidget):
         self.clouds_spin = QSpinBox()
         self.clouds_spin.setRange(0, 100)
         self.clouds_spin.setSuffix(" %")
-        self.split_check = QCheckBox("Split search per year "
-                                     "(2001, 2002, 2003 ...)")
-        self.subfolder_check = QCheckBox("Each year in its own sub-folder")
         grid.addWidget(QLabel("From:"), 0, 0)
         grid.addWidget(self.date_from, 0, 1)
         grid.addWidget(QLabel("To:"), 0, 2)
         grid.addWidget(self.date_to, 0, 3)
         grid.addWidget(QLabel("Max clouds:"), 1, 0)
         grid.addWidget(self.clouds_spin, 1, 1)
-        grid.addWidget(self.split_check, 2, 0, 1, 4)
-        grid.addWidget(self.subfolder_check, 3, 0, 1, 4)
         layout.addWidget(group)
 
         # 4. products
@@ -267,9 +347,15 @@ class MainWindow(QWidget):
         grid.addWidget(self.workers_spin, 0, 1)
         grid.addWidget(QLabel("Parallel product builds (RAM!):"), 1, 0)
         grid.addWidget(self.builders_spin, 1, 1)
-        grid.addWidget(QLabel("Output folder:"), 2, 0, 1, 2)
+        self.name_edit = QLineEdit()
+        self.name_edit.setToolTip("Sub-folder created inside the output "
+                                  "path. Leave empty to save straight "
+                                  "into the output path.")
+        grid.addWidget(QLabel("Output path:"), 2, 0, 1, 2)
         grid.addWidget(self.folder_edit, 3, 0)
         grid.addWidget(folder_button, 3, 1)
+        grid.addWidget(QLabel("Folder name:"), 4, 0, 1, 2)
+        grid.addWidget(self.name_edit, 5, 0, 1, 2)
         layout.addWidget(group)
 
         self.search_button = self._big_button("SEARCH SCENES", self.search)
@@ -305,10 +391,16 @@ class MainWindow(QWidget):
              "Status"])
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(
             5, QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(lambda _: self.update_counter())
+        self.table.currentCellChanged.connect(
+            lambda row, *_: self.show_preview(row))
         layout.addWidget(self.table, 3)
 
         buttons = QHBoxLayout()
@@ -349,6 +441,27 @@ class MainWindow(QWidget):
         layout.addWidget(self.log, 1)
         return panel
 
+    def _build_preview(self):
+        group = QGroupBox("Preview")
+        layout = QVBoxLayout(group)
+        self.preview_label = PreviewLabel()
+        self.preview_label.show_text("Click a scene in the table\n"
+                                     "to see its quick-look image.")
+        layout.addWidget(self.preview_label, 1)
+        self.preview_caption = QLabel("")
+        self.preview_caption.setWordWrap(True)
+        self.preview_caption.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.preview_caption.setStyleSheet("font-weight: normal;")
+        layout.addWidget(self.preview_caption)
+        hint = QLabel(f"Low-resolution quick-look of the whole scene. "
+                      f"<span style='color:{AOI_COLOR};'>■</span> "
+                      f"area of interest (as searched).")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray; font-weight: normal;")
+        layout.addWidget(hint)
+        return group
+
     def _big_button(self, text, slot):
         button = QPushButton(text)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -363,7 +476,6 @@ class MainWindow(QWidget):
     # ---- settings ----------------------------------------------------------
     def load_settings(self):
         s = self.settings
-        self.user_edit.setText(s.value("cdse_user", ""))
         self.file_edit.setText(s.value("aoi_file", ""))
         self.refresh_layers(s.value("aoi_layer", ""))
         if s.value("aoi_mode", "file") == "bbox":
@@ -376,9 +488,6 @@ class MainWindow(QWidget):
         self.date_to.setDate(QDate.fromString(
             s.value("date_to", "2003-12-31"), "yyyy-MM-dd"))
         self.clouds_spin.setValue(int(s.value("clouds", 20)))
-        self.split_check.setChecked(s.value("split", "true") == "true")
-        self.subfolder_check.setChecked(
-            s.value("subfolders", "true") == "true")
         products = s.value("products", "RGB,NDVI").split(",")
         for key, check in self.product_checks.items():
             check.setChecked(key in products)
@@ -404,14 +513,32 @@ class MainWindow(QWidget):
         """Swap missions, hint, extra-band label, login box and the
         raw-only lock to match the chosen source."""
         s = self.settings
+        old_auth = None
         if self.source_key is not None:      # remember the old ticks
             s.setValue(f"platforms_{self.source_key}",
                        ",".join(self.chosen_platforms()))
             if self.raw_check.isEnabled():
                 s.setValue("raw_only",
                            str(self.raw_check.isChecked()).lower())
+            s.setValue(f"folder_name_{self.source_key}",
+                       self.name_edit.text().strip())
+            old_auth = fast_engine.SOURCES[self.source_key]["auth"]
+            if old_auth:
+                s.setValue(f"{old_auth}_user", self.user_edit.text().strip())
         self.source_key = self.source_combo.currentData()
         source = self.current_source()
+        self.name_edit.setText(s.value(f"folder_name_{self.source_key}",
+                                       source["folder"]))
+        if source["auth"]:
+            login = fast_engine.LOGINS[source["auth"]]
+            self.login_title.setText(login["title"])
+            self.user_edit.setPlaceholderText(login["user_hint"])
+            self.password_edit.setPlaceholderText(login["secret_hint"])
+            url, text = login["link"]
+            self.signup_label.setText(f'<a href="{url}">{text}</a>')
+            if old_auth != source["auth"]:   # never reuse another login
+                self.user_edit.setText(s.value(f"{source['auth']}_user", ""))
+                self.password_edit.clear()
 
         for check in self.platform_checks.values():
             self.platform_grid.removeWidget(check)
@@ -429,6 +556,11 @@ class MainWindow(QWidget):
         self.source_hint.setText(source["hint"])
 
         self.extra_checks["qa_pixel"].setText(f"+ {source['extra_label']}")
+        for band, check in self.extra_checks.items():
+            has = source["asset_map"].get(band, band) is not None
+            check.setEnabled(has)
+            if not has:
+                check.setChecked(False)
         self.login_box.setVisible(bool(source["auth"]))
         builds = source["products"]
         self.raw_check.setEnabled(builds)
@@ -445,7 +577,9 @@ class MainWindow(QWidget):
         s.setValue("source", self.source_key)
         s.setValue(f"platforms_{self.source_key}",
                    ",".join(self.chosen_platforms()))
-        s.setValue("cdse_user", self.user_edit.text().strip())
+        auth = fast_engine.SOURCES[self.source_key]["auth"]
+        if auth:
+            s.setValue(f"{auth}_user", self.user_edit.text().strip())
         s.setValue("aoi_file", self.file_edit.text().strip())
         s.setValue("aoi_layer", self.layer_combo.currentText())
         s.setValue("aoi_mode",
@@ -456,9 +590,8 @@ class MainWindow(QWidget):
                    self.date_from.date().toString("yyyy-MM-dd"))
         s.setValue("date_to", self.date_to.date().toString("yyyy-MM-dd"))
         s.setValue("clouds", self.clouds_spin.value())
-        s.setValue("split", str(self.split_check.isChecked()).lower())
-        s.setValue("subfolders",
-                   str(self.subfolder_check.isChecked()).lower())
+        s.setValue(f"folder_name_{self.source_key}",
+                   self.name_edit.text().strip())
         s.setValue("products", ",".join(
             k for k, c in self.product_checks.items() if c.isChecked()))
         s.setValue("extras", ",".join(
@@ -555,7 +688,6 @@ class MainWindow(QWidget):
         self.search_stop.clear()
         self.search_events = []
         clouds = self.clouds_spin.value()
-        split = self.split_check.isChecked()
         source = self.current_source()
         self.log_message(f"Source: {source['label']}")
 
@@ -563,19 +695,21 @@ class MainWindow(QWidget):
             try:
                 result = fast_engine.search_chunks(
                     source, aoi, date_from, date_to, clouds, platforms,
-                    split,
+                    False,
                     log=lambda t: self.search_events.append(("log", t)),
                     stop=self.search_stop)
-                self.search_events.append(("result", (result, source)))
+                self.search_events.append(("result",
+                                           (result, source, aoi)))
             except Exception as error:
                 self.search_events.append(("error", str(error)))
 
         self.search_thread = threading.Thread(target=work, daemon=True)
         self.search_thread.start()
 
-    def show_results(self, results, source):
+    def show_results(self, results, source, aoi=None):
         self.results = results
         self.rows_source = source
+        self.rows_aoi = aoi
         self.rows = [(label, item) for label, items in results
                      for item in items]
         self.table.blockSignals(True)
@@ -605,6 +739,72 @@ class MainWindow(QWidget):
                                    f" — {per_group}")
         self.update_counter()
         self.download_button.setEnabled(bool(self.rows))
+        if self.rows:
+            self.table.selectRow(0)
+            self.show_preview(0)
+        else:
+            self.preview_wanted = None
+            self.preview_caption.setText("")
+            self.preview_label.show_text("No scenes found.")
+
+    # ---- preview -----------------------------------------------------------
+    def show_preview(self, row):
+        if not 0 <= row < len(self.rows):
+            return
+        label, item = self.rows[row]
+        scene_id = item["id"]
+        clouds = engine.scene_clouds(item)
+        self.preview_caption.setText(
+            f"<b>{engine.scene_date(item)}</b> — "
+            f"{engine.scene_platform(item)}, clouds "
+            f"{'?' if clouds is None else f'{clouds:.1f} %'}<br>"
+            f"{scene_id}")
+        self.preview_wanted = scene_id
+        self.preview_item = item
+        if scene_id in self.preview_cache:
+            self.draw_preview(self.preview_cache[scene_id])
+            return
+        self.preview_label.show_text("Loading preview...")
+        if scene_id in self.preview_loading:
+            return
+        self.preview_loading.add(scene_id)
+
+        def work():
+            try:
+                data = fast_engine.fetch_preview(item, self.preview_session)
+                self.preview_events.append(("ok", scene_id, data))
+            except Exception as error:
+                self.preview_events.append(("error", scene_id, str(error)))
+
+        self.preview_pool.submit(work)
+
+    def draw_preview(self, data):
+        pixmap = QPixmap()
+        if pixmap.loadFromData(data):
+            try:
+                rings = aoi_on_preview(self.rows_aoi, self.preview_item)
+            except Exception as error:      # never lose the image
+                self.log_message(f"AOI outline: {error}")
+                rings = None
+            self.preview_label.show_pixmap(pixmap, rings)
+        else:
+            self.preview_label.show_text("Could not read the preview "
+                                         "image.")
+
+    def poll_previews(self):
+        while self.preview_events:
+            kind, scene_id, payload = self.preview_events.pop(0)
+            self.preview_loading.discard(scene_id)
+            if kind == "ok":
+                if len(self.preview_cache) >= 100:   # keep RAM small
+                    self.preview_cache.pop(next(iter(self.preview_cache)))
+                self.preview_cache[scene_id] = payload
+            if scene_id != self.preview_wanted:      # user moved on
+                continue
+            if kind == "ok":
+                self.draw_preview(payload)
+            else:
+                self.preview_label.show_text(f"No preview:\n{payload}")
 
     def apply_strategy(self):
         mode = self.strategy_combo.currentIndex()
@@ -674,10 +874,8 @@ class MainWindow(QWidget):
         login = self.check_login(source)
         if login is False:
             return
-        subfolders = self.subfolder_check.isChecked()
-        base = os.path.join(folder, source["folder"])
-        jobs = [(item, os.path.join(base, label) if subfolders else base,
-                 source) for label, item in selected]
+        base = os.path.join(folder, self.name_edit.text().strip())
+        jobs = [(item, base, source) for _, item in selected]
 
         # a run is going: just add to its queue
         if self.downloader is not None:
@@ -699,7 +897,7 @@ class MainWindow(QWidget):
         if QMessageBox.question(
                 self, "Start?",
                 f"Download {len(selected)} scenes (~{gb:.1f} GB) into\n"
-                f"{folder}\n\nwith {self.workers_spin.value()} parallel "
+                f"{os.path.normpath(base)}\n\nwith {self.workers_spin.value()} parallel "
                 f"downloads?") != QMessageBox.StandardButton.Yes:
             return
 
@@ -733,16 +931,15 @@ class MainWindow(QWidget):
         False = missing or wrong (the user has been told)."""
         if not source["auth"]:
             return None
+        login = fast_engine.LOGINS[source["auth"]]
         user = self.user_edit.text().strip()
-        password = self.password_edit.text()
+        password = self.password_edit.text().strip()
         if not user or not password:
-            QMessageBox.warning(self, "Login", "Enter your Copernicus "
-                                "Data Space e-mail and password "
-                                "(section 0).")
+            QMessageBox.warning(self, "Login", login["missing"])
             return False
         try:
-            fast_engine.TokenAuth(fast_engine.make_session(2), user,
-                                  password).headers()
+            login["auth"](fast_engine.make_session(2), user,
+                          password).headers()
         except Exception as error:
             QMessageBox.warning(self, "Login", str(error))
             return False
@@ -769,6 +966,7 @@ class MainWindow(QWidget):
                 self.search_button.setEnabled(True)
                 self.download_button.setEnabled(bool(self.rows))
                 QMessageBox.critical(self, "Search failed", payload)
+        self.poll_previews()
 
         if self.downloader is None:
             return

@@ -139,14 +139,6 @@ TOOLS = [
         "downloads never slow down QGIS; needs Anaconda Python.",
      "tags": ["satellite", "landsat", "sentinel", "imagery", "ndvi",
               "download", "remote sensing"]},
-    {"key": "satellite_load",
-     "name": "Add Downloaded Imagery",
-     "badge": "QGIS",
-     "description":
-        "Load every GeoTIFF in a downloader output folder into the map, "
-        "one layer group per sub-folder (year).",
-     "tags": ["satellite", "landsat", "sentinel", "imagery", "load",
-              "geotiff", "raster"]},
 ]
 
 
@@ -260,10 +252,6 @@ class ToolLauncher:
         proc = satellite_launcher.launch(self.iface, self._message_parent())
         if proc is not None:
             self._launched_procs.append(proc)
-
-    def _launch_satellite_load(self):
-        from . import satellite_launcher
-        satellite_launcher.load_results(self.iface, self._message_parent())
 
     def _launch_plotting(self):
         from .plotting_tool.plotting_tool import PlottingToolApp
