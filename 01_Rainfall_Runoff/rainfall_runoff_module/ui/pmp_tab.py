@@ -242,10 +242,13 @@ class PmpTab(QWidget):
         self.gtsmr_tab = GtsmrTab()
         from .zone_map_tab import ZoneMapTab
         from .gsdm_map_tab import GsdmMapTab
+        from .temporal_tab import TemporalPatternTab
         self.zone_map_tab = ZoneMapTab()
         self.gsdm_map_tab = GsdmMapTab()
+        self.temporal_tab = TemporalPatternTab()
         tabs.addTab(self.gsdm_tab, "GSDM")
         tabs.addTab(self.gtsmr_tab, "GTSMR / GSAM")
+        tabs.addTab(self.temporal_tab, "Temporal pattern")
         tabs.addTab(self.zone_map_tab, "GTSMR/GSAM zone map")
         tabs.addTab(self.gsdm_map_tab, "GSDM zone map")
         right_layout.addWidget(tabs, 1)
@@ -398,6 +401,8 @@ class PmpTab(QWidget):
                 tab.cases.list.setCurrentRow(r)
                 tab.cases.remove_current()
         self._case_list.setCurrentRow(min(r, self._case_list.count() - 1))
+        # setCurrentRow is silent when the row number is unchanged.
+        self._push_case_to_temporal_tab(self._current_row())
 
     def _on_case_renamed(self, item):
         if self._loading:
@@ -469,6 +474,8 @@ class PmpTab(QWidget):
             if row < len(sub_cases):
                 sub_cases[row].name = new_name
                 tab.cases.refresh_labels()
+        if row == self._current_row():
+            self._push_case_to_temporal_tab(row)
 
     def _on_case_row_changed(self, row):
         """Switch every sub-tab to the row-th case, and restore its layer."""
@@ -477,6 +484,7 @@ class PmpTab(QWidget):
         for tab in (self.gsdm_tab, self.gtsmr_tab):
             if row < tab.cases.list.count():
                 tab.cases.list.setCurrentRow(row)
+        self._push_case_to_temporal_tab(row)
         # Restore the case's stored catchment layer.
         layer = self._session_cases[row].get("layer")
         if self._layer_combo is not None and layer is not None:
@@ -484,6 +492,19 @@ class PmpTab(QWidget):
             self._layer_combo.setLayer(layer)
             self._layer_combo.blockSignals(False)
         self._on_catchment_layer_changed()
+
+    def _push_case_to_temporal_tab(self, row):
+        """Point the Temporal pattern tab at session case ``row``."""
+        tab = getattr(self, "temporal_tab", None)
+        if tab is None or not (0 <= row < len(self._session_cases)):
+            return
+        case = self._session_cases[row]
+        tab.set_case(
+            case.setdefault("temporal", {}),
+            _sub_case(self.gsdm_tab, row),
+            _sub_case(self.gtsmr_tab, row),
+            case["name"],
+        )
 
     # ---------------------------------------------------- catchment
     def _on_catchment_layer_changed(self, *_args):
@@ -697,6 +718,17 @@ class PmpTab(QWidget):
                 + ["", ""]
                 + list(gsam_row)
             )
+
+        # Temporal pattern the case has chosen on the Temporal pattern tab
+        # (or its defaults, if the tab was never opened for this case).
+        from .temporal_tab import workbook_block
+        block = workbook_block(
+            session_case.get("temporal") or {}, gsdm_case, gtsmr_case
+        )
+        if block:
+            ws.append([])
+            for row in block:
+                ws.append(row)
 
     def _picker_catchment_for(self, gtsmr_case, gsdm_case):
         for pair, tab in (
